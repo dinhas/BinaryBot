@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 DATA_DIR = Path(__file__).parent.parent.parent / "data"
 RAW_DIR = DATA_DIR / "raw"
@@ -13,13 +13,29 @@ DEFAULT_COMPRESSION = "gzip"
 
 
 def load_binance_day(date):
-    """Load Binance aggTrades for a given date, with UTC timestamps."""
+    """Load Binance aggTrades for a given date, with UTC timestamps.
+
+    Handles both layouts: legacy headerless CSVs and newer CSVs with a
+    header row (agg_trade_id,price,...,is_buyer_maker as true/false).
+    """
     path = RAW_DIR / "binance" / f"BTCUSDT-aggTrades-{date.strftime('%Y-%m-%d')}.zip"
-    if not path.exists():
+    if not path.exists() or path.stat().st_size == 0:
         return None
     df = pd.read_csv(path, compression="zip", header=None,
                      names=["trade_id", "price", "qty", "first_id", "last_id", "timestamp", "is_buyer_maker"])
-    df["side"] = np.where(df["is_buyer_maker"].astype(bool), -1, 1)
+    # Drop a possible header row (and any non-numeric junk rows).
+    df["price"] = pd.to_numeric(df["price"], errors="coerce")
+    df["qty"] = pd.to_numeric(df["qty"], errors="coerce")
+    df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce")
+    df = df.dropna(subset=["price", "qty", "timestamp"])
+    if df.empty:
+        return None
+    maker = df["is_buyer_maker"]
+    if maker.dtype == object:
+        maker_bool = maker.astype(str).str.lower().isin(["true", "1"])
+    else:
+        maker_bool = maker.astype(bool)
+    df["side"] = np.where(maker_bool, -1, 1)
     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
     return df[["timestamp", "price", "qty", "side"]]
 
@@ -108,7 +124,7 @@ if __name__ == "__main__":
     parser.add_argument("--compression", default=DEFAULT_COMPRESSION, help="Parquet compression codec (default: gzip)")
     args = parser.parse_args()
 
-    end = datetime.strptime(args.end, "%Y-%m-%d").date() if args.end else (datetime.utcnow() - timedelta(days=1)).date()
+    end = datetime.strptime(args.end, "%Y-%m-%d").date() if args.end else (datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)).date()
     start = datetime.strptime(args.start, "%Y-%m-%d").date() if args.start else end - timedelta(days=args.days - 1)
     if start > end:
         parser.error("start must not be after end")
